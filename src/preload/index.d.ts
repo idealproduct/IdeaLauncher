@@ -1,4 +1,5 @@
-﻿import type { ElectronAPI } from "@electron-toolkit/preload";
+import type { LauncherLog } from "../shared/logs";
+import type { ElectronAPI } from "@electron-toolkit/preload";
 import type { MinecraftVersion } from "@xmcl/installer";
 import type {
   ContentSearch,
@@ -29,10 +30,34 @@ declare global {
   interface Window {
     electron: ElectronAPI;
     api: {
+      getLogs(): Promise<LauncherLog[]>;
+      writeLog(
+        message: string,
+        level?: "info" | "warn" | "error",
+      ): Promise<void>;
+      onLogsChanged(callback: (entries: LauncherLog[]) => void): () => void;
       getDownloads(): Promise<DownloadTask[]>;
-      getDownloadSettings(): Promise<{ directory: string }>;
-      chooseDownloadDirectory(): Promise<{ directory: string }>;
-      resetDownloadDirectory(): Promise<{ directory: string }>;
+      cancelDownload(id: string): Promise<void>;
+      setDownloadConcurrency(value: number): Promise<{
+        directory: string;
+        concurrency: number;
+        recommendedConcurrency: number;
+      }>;
+      getDownloadSettings(): Promise<{
+        directory: string;
+        concurrency: number;
+        recommendedConcurrency: number;
+      }>;
+      chooseDownloadDirectory(): Promise<{
+        directory: string;
+        concurrency: number;
+        recommendedConcurrency: number;
+      }>;
+      resetDownloadDirectory(): Promise<{
+        directory: string;
+        concurrency: number;
+        recommendedConcurrency: number;
+      }>;
       openDownloadDirectory(id?: string): Promise<void>;
       openRestrictedDownloads(id: string): Promise<void>;
       selectDownloadFiles(
@@ -81,6 +106,7 @@ declare global {
       }>;
       getGpuAdapters(): Promise<GpuAdapterSummary[]>;
       getInstances(): Promise<InstanceSummary[]>;
+      openInstanceDirectory(instanceId: string): Promise<void>;
       updateInstance(payload: UpdateInstancePayload): Promise<InstanceSummary>;
       launchInstance(instanceId: string): Promise<{ success: true }>;
       stopInstance(instanceId: string): Promise<{ success: true }>;
@@ -98,7 +124,6 @@ declare global {
         name: string;
         version: string;
         loader: "vanilla" | "forge" | "fabric" | "neoforge";
-        launchAfterInstall?: boolean;
       }): Promise<unknown>;
       onInstanceInstallProgress(
         callback: (percent: number) => void,

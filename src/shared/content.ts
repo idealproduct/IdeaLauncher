@@ -79,6 +79,8 @@ export type DownloadStatus =
   | "downloading"
   | "installing"
   | "waiting"
+  | "canceling"
+  | "canceled"
   | "complete"
   | "failed";
 export interface RestrictedDownload {
@@ -93,7 +95,7 @@ export interface RestrictedDownload {
 export interface DownloadTask {
   id: string;
   name: string;
-  kind: ContentKind;
+  kind: ContentKind | "instance";
   status: DownloadStatus;
   message: string;
   percent: number;
@@ -107,9 +109,10 @@ export interface DownloadTask {
   instanceId?: string;
   directory?: string;
   restrictedFiles: RestrictedDownload[];
+  cancelable?: boolean;
 }
 export function isDownloadActive(task: DownloadTask): boolean {
-  return !["complete", "failed"].includes(task.status);
+  return !["complete", "failed", "canceled"].includes(task.status);
 }
 export interface PackPreview {
   token: string;

@@ -9,6 +9,7 @@ import {
 } from "../../../shared/content";
 import type { InstanceSummary } from "../../../shared/launcher";
 import { CurseForgeClient, downloadContent } from "./CurseForge";
+import { parallelEach } from "./Parallel";
 import {
   safeRelativePath,
   type PackPlan,
@@ -69,6 +70,7 @@ export async function fetchCurseFile(
   item: InstallFile,
   selectLocal?: (item: InstallFile) => Promise<Buffer>,
   onProgress?: (received: number, total?: number) => void,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   if (
     !Number.isSafeInteger(item.file.fileLength) ||
@@ -92,6 +94,7 @@ export async function fetchCurseFile(
           512 * 1024 ** 2,
           fetch,
           onProgress,
+          signal,
         );
   if (buffer.length !== item.file.fileLength)
     throw new Error("下載檔案大小與來源不符");
@@ -254,6 +257,8 @@ export async function populatePack(
   progress: (message: string, percent: number) => void,
   selectLocal?: (item: InstallFile) => Promise<Buffer>,
   options?: {
+    concurrency?: number;
+    signal?: AbortSignal;
     curseFiles?: InstallFile[];
     onBytes?: (
       received: number,
@@ -278,90 +283,110 @@ export async function populatePack(
       (sum, item) => sum + item.file.fileLength,
       0,
     ) ?? 0) + plan.remoteFiles.reduce((sum, file) => sum + file.fileSize, 0);
-  for (const reference of plan.curseFiles) {
-    const known = options?.curseFiles?.find(
-      (item) =>
-        item.file.id === reference.fileID &&
-        item.project.id === reference.projectID,
+  const receivedBytes = new Map<string, number>();
+  const report = (key: string, received: number, name: string): void => {
+    receivedBytes.set(key, received);
+    options?.onBytes?.(
+      [...receivedBytes.values()].reduce((a, b) => a + b, 0),
+      totalBytes,
+      name,
+      done,
+      count,
     );
-    const project =
-      known?.project ?? (await client.project(reference.projectID));
-    const file =
-      known?.file ?? (await client.file(reference.projectID, reference.fileID));
-    if (project.kind === "modpack")
-      throw new Error("模組包內不得包含其他模組包");
-    // Modpacks explicitly pin these file IDs. Do not substitute files or infer
-    // loader support from incomplete metadata on older CurseForge releases.
-    const filename = safeRelativePath(file.fileName);
-    if (filename.includes("/")) throw new Error("檔案名稱不正確");
-    const target = join(destination, contentFolders[project.kind], filename);
-    await mkdir(dirname(target), { recursive: true });
-    const onProgress = (received: number): void =>
-      options?.onBytes?.(
-        bytesDone + received,
-        totalBytes,
-        file.fileName,
-        done,
-        count,
+  };
+  const targets = new Set<string>();
+  const reserve = (path: string): void => {
+    const key = path.toLowerCase();
+    if (targets.has(key)) throw new Error("模組包檔案路徑重複");
+    targets.add(key);
+  };
+  await parallelEach(
+    plan.curseFiles,
+    options?.concurrency ?? 1,
+    async (reference) => {
+      const known = options?.curseFiles?.find(
+        (item) =>
+          item.file.id === reference.fileID &&
+          item.project.id === reference.projectID,
       );
-    const data = options?.fetchFile
-      ? await options.fetchFile({ project, file }, onProgress)
-      : await fetchCurseFile(
-          client,
-          { project, file },
-          selectLocal,
-          onProgress,
-        );
-    await writeFile(target, data);
-    bytesDone += data.length;
-    inventory.push({
-      projectId: project.id,
-      fileId: file.id,
-      path: `${contentFolders[project.kind]}/${filename}`,
-      kind: project.kind,
-    });
-    progress(
-      `下載模組包內容：${++done}/${count} · ${project.name}`,
-      Math.round((done / Math.max(count, 1)) * 45),
-    );
-  }
-  for (const file of plan.remoteFiles) {
-    let data: Buffer | undefined;
-    let failure: unknown;
-    for (const url of file.downloads) {
-      try {
-        data = await downloadContent(
-          url,
-          file.hashes,
-          512 * 1024 ** 2,
-          fetch,
-          (received) =>
-            options?.onBytes?.(
-              bytesDone + received,
-              totalBytes,
-              file.path,
-              done,
-              count,
-            ),
-        );
-        if (data.length !== file.fileSize)
-          throw new Error("模組包檔案大小驗證失敗");
-        break;
-      } catch (error) {
-        data = undefined;
-        failure = error;
+      const project =
+        known?.project ?? (await client.project(reference.projectID));
+      const file =
+        known?.file ??
+        (await client.file(reference.projectID, reference.fileID));
+      if (project.kind === "modpack")
+        throw new Error("模組包內不得包含其他模組包");
+      // Modpacks explicitly pin these file IDs. Do not substitute files or infer
+      // loader support from incomplete metadata on older CurseForge releases.
+      const filename = safeRelativePath(file.fileName);
+      if (filename.includes("/")) throw new Error("檔案名稱不正確");
+      const target = join(destination, contentFolders[project.kind], filename);
+      reserve(target);
+      await mkdir(dirname(target), { recursive: true });
+      const onProgress = (received: number): void =>
+        report(`curse:${file.id}`, received, file.fileName);
+      const data = options?.fetchFile
+        ? await options.fetchFile({ project, file }, onProgress)
+        : await fetchCurseFile(
+            client,
+            { project, file },
+            selectLocal,
+            onProgress,
+            options?.signal,
+          );
+      await writeFile(target, data);
+      bytesDone += data.length;
+      inventory.push({
+        projectId: project.id,
+        fileId: file.id,
+        path: `${contentFolders[project.kind]}/${filename}`,
+        kind: project.kind,
+      });
+      progress(
+        `下載模組包內容：${++done}/${count} · ${project.name}`,
+        Math.round((done / Math.max(count, 1)) * 45),
+      );
+    },
+    options?.signal,
+  );
+  await parallelEach(
+    plan.remoteFiles,
+    options?.concurrency ?? 1,
+    async (file) => {
+      let data: Buffer | undefined;
+      let failure: unknown;
+      for (const url of file.downloads) {
+        try {
+          data = await downloadContent(
+            url,
+            file.hashes,
+            512 * 1024 ** 2,
+            fetch,
+            (received) => report(`remote:${file.path}`, received, file.path),
+            options?.signal,
+          );
+          if (data.length !== file.fileSize)
+            throw new Error("模組包檔案大小驗證失敗");
+          break;
+        } catch (error) {
+          data = undefined;
+          failure = error;
+        }
       }
-    }
-    if (!data) throw failure ?? new Error("無法下載模組包內容");
-    const target = join(destination, safeRelativePath(file.path));
-    await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, data);
-    bytesDone += data.length;
-    progress(
-      `下載模組包內容：${++done}/${count}`,
-      Math.round((done / Math.max(count, 1)) * 45),
-    );
-  }
+      if (!data) throw failure ?? new Error("無法下載模組包內容");
+      const target = join(destination, safeRelativePath(file.path));
+      reserve(target);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, data);
+      bytesDone += data.length;
+      progress(
+        `下載模組包內容：${++done}/${count}`,
+        Math.round((done / Math.max(count, 1)) * 45),
+      );
+    },
+    options?.signal,
+  );
+  options?.signal?.throwIfAborted();
   await extractPackOverrides(archive, plan, destination);
   options?.onBytes?.(bytesDone, totalBytes, "", count, count);
   if (inventory.length)

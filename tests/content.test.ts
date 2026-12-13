@@ -65,7 +65,7 @@ const cfManifest = {
 };
 
 function zip(
-  entries: { path: string; data: string; attributes?: number }[],
+  entries: { path: string; data: string | Buffer; attributes?: number }[],
 ): Buffer {
   const parts: Buffer[] = [],
     central: Buffer[] = [];
@@ -81,7 +81,8 @@ function zip(
   };
   for (const entry of entries) {
     const name = Buffer.from(entry.path),
-      data = Buffer.from(entry.data);
+      data =
+        typeof entry.data === "string" ? Buffer.from(entry.data) : entry.data;
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
@@ -524,6 +525,23 @@ test("imported CurseForge packs preserve pinned file inventory for later upgrade
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("pack inspection preserves an embedded icon without depending on its temporary archive path", async () => {
+  const image = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const archive = zip([
+    { path: "manifest.json", data: JSON.stringify(cfManifest) },
+    { path: "icon.png", data: image },
+  ]);
+  const plan = await inspectPackArchive(archive);
+  assert.equal(plan.icon, `data:image/png;base64,${image.toString("base64")}`);
+  const without = await inspectPackArchive(
+    zip([{ path: "manifest.json", data: JSON.stringify(cfManifest) }]),
+  );
+  assert.equal(without.icon, undefined);
 });
 
 test("API keys are encrypted at rest and only plaintext in memory when requested", async () => {

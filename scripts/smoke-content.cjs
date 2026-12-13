@@ -13,7 +13,7 @@ if (!process.versions.electron) {
   if (result.stderr) process.stderr.write(result.stderr);
   process.exitCode = result.status ?? 1;
 } else {
-  const { app, safeStorage } = require("electron");
+  const { app } = require("electron");
   const fs = require("node:fs");
   const ts = require("typescript");
   const { join } = require("node:path");
@@ -44,7 +44,6 @@ if (!process.versions.electron) {
     .then(async () => {
       const {
         CurseForgeClient,
-        CurseForgeKeyStore,
       } = require("../src/main/app/content/CurseForge.ts");
       const {
         fetchCurseFile,
@@ -53,11 +52,10 @@ if (!process.versions.electron) {
       const {
         inspectPackArchive,
       } = require("../src/main/app/content/PackArchive.ts");
-      const keys = new CurseForgeKeyStore(
-        join(app.getPath("userData"), "curseforge-key.enc"),
-        safeStorage,
-      );
-      const client = new CurseForgeClient(() => keys.get());
+      const {
+        getPublisherKey,
+      } = require("../src/main/app/content/PublisherKey.ts");
+      const client = new CurseForgeClient(async () => getPublisherKey());
       for (const [kind, query] of [
         ["modpack", "Fabulously Optimized"],
         ["mod", "Sodium"],

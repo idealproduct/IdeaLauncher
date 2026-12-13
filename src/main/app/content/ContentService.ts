@@ -3,7 +3,6 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
-  safeStorage,
   shell,
   type WebContents,
 } from "electron";
@@ -17,9 +16,9 @@ import {
   stat,
   writeFile,
 } from "fs/promises";
-import { basename, join } from "path";
+import { basename, join, resolve, dirname } from "path";
 import { randomUUID } from "crypto";
-import { CurseForgeClient, CurseForgeKeyStore } from "./CurseForge";
+import { CurseForgeClient } from "./CurseForge";
 import {
   inspectPackArchive,
   safeRelativePath,
@@ -49,9 +48,17 @@ import { DownloadQueue, type DownloadContext } from "./DownloadQueue";
 import { DownloadSettingsStore } from "./DownloadSettingsStore";
 import { RestrictedBrowser } from "./RestrictedBrowser";
 import { restrictedDownloads, verifyCurseFile } from "./ManualDownloads";
+import { parallelEach } from "./Parallel";
+import { installContext } from "../installer/InstallContext";
+import { getPublisherKey } from "./PublisherKey";
+import { writeLog } from "../logging";
+import { projectIcon, localInstanceIcon } from "./InstanceImages";
 
 interface WorkState {
+  icon?: string;
   root: string;
+  concurrency: number;
+  signal?: AbortSignal;
   directory?: string;
   manual: Map<number, string>;
   cached: Map<number, string>;
@@ -64,20 +71,31 @@ interface WorkState {
 }
 
 export function setupContentIPC(): void {
-  const keys = new CurseForgeKeyStore(
-    join(app.getPath("userData"), "curseforge-key.enc"),
-    safeStorage,
-  );
-  const client = new CurseForgeClient(() => keys.get());
+  const publisherKey = getPublisherKey();
+  const client = new CurseForgeClient(async () => publisherKey);
   const settings = new DownloadSettingsStore(
     join(app.getPath("userData"), "download-settings.json"),
     app.getPath("downloads"),
   );
   const browser = new RestrictedBrowser();
   const workStates = new Map<string, WorkState>();
+  const taskMessages = new Map<string, string>();
   const queue = new DownloadQueue((tasks) => {
+    for (const task of tasks) {
+      const value = `${task.status}:${task.message}`;
+      if (taskMessages.get(task.id) !== value) {
+        taskMessages.set(task.id, value);
+        writeLog(
+          task.message,
+          `下載 · ${task.name}`,
+          task.status === "failed" ? "error" : "info",
+          task.id,
+        );
+      }
+    }
     for (const task of tasks)
-      if (["complete", "failed"].includes(task.status)) browser.finish(task.id);
+      if (["complete", "failed", "canceling", "canceled"].includes(task.status))
+        browser.finish(task.id);
     const ids = new Set(tasks.map((task) => task.id));
     for (const id of workStates.keys()) if (!ids.has(id)) workStates.delete(id);
     for (const window of BrowserWindow.getAllWindows())
@@ -132,7 +150,14 @@ export function setupContentIPC(): void {
       progress(data.length, data.length);
       return data;
     }
-    const data = await fetchCurseFile(client, item, undefined, progress);
+    const data = await fetchCurseFile(
+      client,
+      item,
+      undefined,
+      progress,
+      state.signal,
+    );
+    state.signal?.throwIfAborted();
     const name = safeRelativePath(item.file.fileName);
     if (name.includes("/")) throw new Error("下載檔名不正確");
     const path = join(state.directory!, "files", String(item.file.id), name);
@@ -217,6 +242,8 @@ export function setupContentIPC(): void {
         () => undefined,
         undefined,
         {
+          concurrency: state.concurrency,
+          signal: context.signal,
           curseFiles: state.files,
           onBytes: byteReporter(state, context),
           fetchFile: (item, progress) => fetchArtifact(state, item, progress),
@@ -239,11 +266,15 @@ export function setupContentIPC(): void {
           version: state.plan.minecraftVersion,
           loader: state.plan.loader,
           loaderVersion: state.plan.loaderVersion,
-          launchAfterInstall: false,
         },
         async (instance) => {
+          context.commit();
           context.update({ message: "套用模組包檔案…", percent: 99 });
           await cp(staging, instance.gamePath, { recursive: true });
+          instance.icon =
+            state.icon ??
+            state.plan?.icon ??
+            (await localInstanceIcon(staging));
         },
         (percent) =>
           context.update({
@@ -258,26 +289,98 @@ export function setupContentIPC(): void {
   };
   const enqueue = async (
     name: string,
-    kind: ContentKind,
+    kind: ContentKind | "instance",
     run: (
       state: WorkState,
       context: DownloadContext,
     ) => Promise<{ instanceId?: string }>,
+    onCleanup?: () => Promise<void>,
   ): Promise<{ taskId: string }> => {
+    const preferences = await settings.read();
     const state: WorkState = {
-      root: (await settings.read()).directory,
+      root: preferences.directory,
+      concurrency: preferences.concurrency,
       manual: new Map(),
       cached: new Map(),
       received: new Map(),
       baseBytes: 0,
       baseFiles: 0,
     };
-    const taskId = queue.enqueue(name, kind, (context) => run(state, context));
+    const taskId = queue.enqueue(
+      name,
+      kind,
+      (context) => {
+        state.signal = context.signal;
+        return installContext.run(
+          { signal: context.signal, concurrency: state.concurrency },
+          () => run(state, context),
+        );
+      },
+      async () => {
+        browser.finish(taskId);
+        if (state.directory) {
+          const target = resolve(state.directory);
+          if (
+            dirname(target) !== resolve(state.root) ||
+            !basename(target).startsWith("IdeaLauncher-")
+          )
+            throw new Error("拒絕清理非任務下載資料夾");
+          await rm(target, {
+            recursive: true,
+            force: true,
+            maxRetries: 5,
+            retryDelay: 100,
+          });
+          state.directory = undefined;
+        }
+        workStates.delete(taskId);
+        await onCleanup?.();
+      },
+    );
     workStates.set(taskId, state);
     return { taskId };
   };
 
   ipcMain.handle("downloads:list", () => queue.snapshot());
+  ipcMain.handle("downloads:cancel", (_event, id: string) => queue.cancel(id));
+  ipcMain.handle("downloads:set-concurrency", (_event, value: number) =>
+    settings.setConcurrency(value),
+  );
+  ipcMain.handle(
+    "instances:enqueue",
+    (
+      event,
+      payload: {
+        name: string;
+        version: string;
+        loader?: InstanceSummary["loader"];
+      },
+    ) => {
+      if (
+        !payload?.name?.trim() ||
+        payload.name.length > 120 ||
+        typeof payload.version !== "string"
+      )
+        throw new Error("實例名稱或版本不正確");
+      return enqueue(
+        payload.name.trim(),
+        "instance",
+        async (_state, context) => {
+          context.update({
+            status: "installing",
+            message: "正在背景安裝實例…",
+          });
+          const result = await createManagedInstance(
+            event.sender,
+            { ...payload, loader: payload.loader ?? "vanilla" },
+            async () => context.commit(),
+            (percent) => context.update({ percent, status: "installing" }),
+          );
+          return { instanceId: result.instance.id };
+        },
+      );
+    },
+  );
   ipcMain.handle("downloads:settings", () => settings.read());
   ipcMain.handle("downloads:choose-directory", async (event) => {
     const result = await chooseFiles(event.sender, {
@@ -311,6 +414,7 @@ export function setupContentIPC(): void {
     if ((await stat(path)).size !== item.file.fileLength)
       throw new Error(`「${item.project.name}」檔案大小與指定版本不符`);
     verifyCurseFile(item, await readFile(path));
+    state.signal?.throwIfAborted();
     state.manual.set(fileId, path);
     state.received.set(fileId, item.file.fileLength);
     const files = restrictedDownloads(state.files!, state.manual);
@@ -372,6 +476,7 @@ export function setupContentIPC(): void {
     let matched = 0;
     const rejected: string[] = [];
     for (const path of chosen.filePaths) {
+      state.signal?.throwIfAborted();
       const size = (await stat(path)).size;
       const candidates = state.files.filter(
         (item) =>
@@ -402,6 +507,7 @@ export function setupContentIPC(): void {
         String(item.file.id),
         safeRelativePath(item.file.fileName),
       );
+      state.signal?.throwIfAborted();
       await mkdir(join(state.directory!, "manual", String(item.file.id)), {
         recursive: true,
       });
@@ -413,7 +519,7 @@ export function setupContentIPC(): void {
   });
 
   ipcMain.handle("content:configured", async () => ({
-    configured: !!(await keys.get()),
+    configured: !!publisherKey,
   }));
   ipcMain.handle("content:search", (_event, query: ContentSearch) =>
     client.search(query),
@@ -505,20 +611,34 @@ export function setupContentIPC(): void {
               );
               try {
                 const report = byteReporter(state, context);
-                let bytes = 0;
-                for (const [index, item] of state.files!.entries()) {
-                  const data = await fetchArtifact(state, item, (received) =>
-                    report(
-                      bytes + received,
-                      total,
-                      item.file.fileName,
-                      index,
-                      state.files!.length,
-                    ),
-                  );
-                  await writeFile(join(staging, String(item.file.id)), data);
-                  bytes += data.length;
-                }
+                const receivedBytes = new Map<number, number>();
+                let completed = 0;
+                await parallelEach(
+                  state.files!,
+                  state.concurrency,
+                  async (item) => {
+                    const data = await fetchArtifact(
+                      state,
+                      item,
+                      (received) => {
+                        receivedBytes.set(item.file.id, received);
+                        report(
+                          [...receivedBytes.values()].reduce(
+                            (a, b) => a + b,
+                            0,
+                          ),
+                          total,
+                          item.file.fileName,
+                          completed,
+                          state.files!.length,
+                        );
+                      },
+                    );
+                    await writeFile(join(staging, String(item.file.id)), data);
+                    completed++;
+                  },
+                  context.signal,
+                );
                 context.update({
                   status: "installing",
                   message: "將已驗證的檔案安裝至實例…",
@@ -526,6 +646,7 @@ export function setupContentIPC(): void {
                   completedFiles: state.files!.length,
                   downloadedBytes: total,
                 });
+                context.commit();
                 await commitContentFiles(
                   instance.gamePath,
                   staging,
@@ -556,6 +677,18 @@ export function setupContentIPC(): void {
             client.file(payload.projectId, payload.fileId),
           ]);
           if (project.kind !== "modpack") throw new Error("此專案不是模組包");
+          if (project.icon) {
+            try {
+              state.icon = await projectIcon(project.icon, context.signal);
+            } catch {
+              context.signal.throwIfAborted();
+              writeLog(
+                "無法取得模組包封面，將使用包內圖示或預設圖像",
+                project.name,
+                "warn",
+              );
+            }
+          }
           state.files = [{ project, file }];
           context.update({ totalBytes: file.fileLength, totalFiles: 1 });
           requireFiles(state, context, state.files);
@@ -629,7 +762,6 @@ export function setupContentIPC(): void {
         throw new Error("匯入預覽已過期");
       if (!payload.name?.trim() || payload.name.length > 120)
         throw new Error("請輸入 1–120 字的實例名稱");
-      previews.delete(payload.token);
       const result = await enqueue(
         payload.name,
         "modpack",
@@ -643,7 +775,11 @@ export function setupContentIPC(): void {
           }
           return runPack(state, context, event.sender, payload.name.trim());
         },
+        async () => {
+          await rm(preview.directory, { recursive: true, force: true });
+        },
       );
+      previews.delete(payload.token);
       return result;
     },
   );

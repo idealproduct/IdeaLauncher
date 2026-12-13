@@ -3,77 +3,41 @@ import { Server } from "http";
 // import open from "open";
 import { shell } from "electron";
 
-import { MicrosoftAuth } from "./MicrosoftAuth";
-import {MinecraftAccount} from "./MicrosoftAuth";
+import { MicrosoftAuth, microsoftAuth } from "./MicrosoftAuth";
+import { MinecraftAccount } from "./MicrosoftAuth";
 
 const PORT = 25555;
 
-
 export class OAuthServer {
+  private server?: Server;
 
-    private server?: Server;
+  private auth: MicrosoftAuth;
 
-    private auth: MicrosoftAuth;
+  constructor() {
+    this.auth = microsoftAuth();
+  }
 
+  async login(): Promise<MinecraftAccount> {
+    return new Promise<MinecraftAccount>(async (resolve, reject) => {
+      const app = express();
 
-    constructor() {
+      this.server = app.listen(PORT, async () => {
+        console.log(`OAuth server running on ${PORT}`);
 
-        this.auth = new MicrosoftAuth();
+        const url = await this.auth.getLoginUrl();
 
-    }
+        await shell.openExternal(url);
+      });
 
+      app.get("/auth", async (req, res) => {
+        try {
+          const code = req.query.code as string;
 
+          if (!code) {
+            throw new Error("No authorization code");
+          }
 
-    async login(): Promise<MinecraftAccount> {
-
-        return new Promise<MinecraftAccount>(async (resolve, reject) => {
-
-
-            const app = express();
-
-
-
-            this.server = app.listen(
-                PORT,
-                async () => {
-
-                    console.log(
-                        `OAuth server running on ${PORT}`
-                    );
-
-
-                    const url =
-                        await this.auth.getLoginUrl();
-
-
-                    await shell.openExternal(url);
-
-                }
-            );
-
-
-
-            app.get(
-                "/auth",
-                async (req, res) => {
-
-                    try {
-
-                        const code =
-                            req.query.code as string;
-
-
-                        if (!code) {
-
-                            throw new Error(
-                                "No authorization code"
-                            );
-
-                        }
-
-
-
-                        res.send(`
+          res.send(`
                             <html>
                             <body>
                                 <h2>
@@ -84,47 +48,24 @@ export class OAuthServer {
                             </html>
                         `);
 
+          const account = await this.auth.login(code);
 
+          this.close();
 
-                        const account =
-                            await this.auth.login(code);
-
-
-
-                        this.close();
-
-
-
-                        resolve(account);
-
-
-                    }
-                    catch(error) {
-
-                        reject(error);
-
-                    }
-
-                }
-            );
-
-
-        });
-
-    }
-
-
-
-    close() {
-
-        if(this.server) {
-
-            this.server.close();
-
-            this.server = undefined;
-
+          resolve(account);
+        } catch (error) {
+          this.close();
+          reject(error);
         }
+      });
+    });
+  }
 
+  close() {
+    if (this.server) {
+      this.server.close();
+
+      this.server = undefined;
     }
-
+  }
 }

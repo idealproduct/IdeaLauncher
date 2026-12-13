@@ -1,17 +1,16 @@
 import { randomUUID } from "crypto";
-import type {
-  ContentKind,
-  DownloadTask,
-  RestrictedDownload,
-} from "../../../shared/content";
+import type { DownloadTask, RestrictedDownload } from "../../../shared/content";
 
 export class AwaitingDownloadFiles extends Error {}
 export interface DownloadContext {
   id: string;
+  signal: AbortSignal;
+  commit(): void;
   update(patch: Partial<Omit<DownloadTask, "id" | "createdAt">>): void;
   requireFiles(files: RestrictedDownload[]): void;
 }
 interface Entry {
+  controller: AbortController;
   task: DownloadTask;
   work: (context: DownloadContext) => Promise<{ instanceId?: string } | void>;
   cleanup?: () => Promise<void>;
@@ -39,13 +38,13 @@ export class DownloadQueue {
   }
   enqueue(
     name: string,
-    kind: ContentKind,
+    kind: DownloadTask["kind"],
     work: Entry["work"],
     cleanup?: Entry["cleanup"],
   ): string {
     if (this.entries.size >= 100) {
       const oldest = [...this.entries.values()].find((entry) =>
-        ["complete", "failed"].includes(entry.task.status),
+        ["complete", "failed", "canceled"].includes(entry.task.status),
       );
       if (oldest) this.entries.delete(oldest.task.id);
       else throw new Error("下載佇列已滿，請等待目前項目完成");
@@ -53,6 +52,7 @@ export class DownloadQueue {
     const id = randomUUID(),
       now = Date.now();
     this.entries.set(id, {
+      controller: new AbortController(),
       task: {
         id,
         name,
@@ -67,6 +67,7 @@ export class DownloadQueue {
         createdAt: now,
         updatedAt: now,
         restrictedFiles: [],
+        cancelable: true,
       },
       work,
       cleanup,
@@ -97,6 +98,37 @@ export class DownloadQueue {
     });
     queueMicrotask(() => void this.drain());
   }
+  async cancel(id: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) throw new Error("找不到下載項目");
+    if (["complete", "failed", "canceled"].includes(entry.task.status)) return;
+    if (entry.task.cancelable === false)
+      throw new Error("正在完成檔案提交，請稍候");
+    const idle = ["queued", "waiting"].includes(entry.task.status);
+    entry.controller.abort(new Error("使用者已取消下載"));
+    this.update(id, {
+      status: "canceling",
+      message: "正在停止下載並清理檔案…",
+      cancelable: false,
+    });
+    if (idle) {
+      try {
+        await entry.cleanup?.();
+        entry.cleanup = undefined;
+        this.update(id, {
+          status: "canceled",
+          message: "已取消下載",
+          currentFile: undefined,
+          directory: undefined,
+        });
+      } catch (error) {
+        this.update(id, {
+          status: "failed",
+          message: `已停止下載，但清理失敗：${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    }
+  }
   private async drain(): Promise<void> {
     if (this.running) return;
     this.running = true;
@@ -109,8 +141,17 @@ export class DownloadQueue {
         const id = entry.task.id;
         const context: DownloadContext = {
           id,
-          update: (patch) => this.update(id, patch),
+          signal: entry.controller.signal,
+          commit: () => {
+            entry.controller.signal.throwIfAborted();
+            this.update(id, { cancelable: false });
+          },
+          update: (patch) => {
+            entry.controller.signal.throwIfAborted();
+            this.update(id, patch);
+          },
           requireFiles: (files) => {
+            entry.controller.signal.throwIfAborted();
             this.update(id, { restrictedFiles: files });
             const missing = files.filter((file) => !file.received);
             if (missing.length) {
@@ -126,30 +167,55 @@ export class DownloadQueue {
           message: "檢查版本與必要依賴…",
         });
         let paused = false;
+        let terminal: Parameters<DownloadContext["update"]>[0] = {};
         try {
           const result = await entry.work(context);
-          this.update(id, {
+          entry.controller.signal.throwIfAborted();
+          terminal = {
             status: "complete",
             message: "安裝完成",
             percent: 100,
             instanceId: result?.instanceId ?? entry.task.instanceId,
             currentFile: undefined,
-          });
+          };
         } catch (error) {
-          paused = error instanceof AwaitingDownloadFiles;
-          this.update(id, {
-            status: paused ? "waiting" : "failed",
+          const canceled = entry.controller.signal.aborted;
+          paused = !canceled && error instanceof AwaitingDownloadFiles;
+          terminal = {
+            status: canceled ? "canceling" : paused ? "waiting" : "failed",
             ...(paused
               ? {}
               : {
-                  message:
-                    error instanceof Error ? error.message : "下載或安裝失敗",
+                  message: canceled
+                    ? "正在清理已取消的下載…"
+                    : error instanceof Error
+                      ? error.message
+                      : "下載或安裝失敗",
                 }),
-          });
+          };
+          if (paused) this.update(id, terminal);
         } finally {
           if (!paused) {
-            await entry.cleanup?.().catch(() => undefined);
-            entry.cleanup = undefined;
+            this.update(id, { cancelable: false });
+            try {
+              await entry.cleanup?.();
+              entry.cleanup = undefined;
+              this.update(id, {
+                ...terminal,
+                ...(entry.controller.signal.aborted
+                  ? { status: "canceled" as const, message: "已取消下載" }
+                  : {}),
+                cancelable: false,
+                directory: undefined,
+                currentFile: undefined,
+              });
+            } catch (error) {
+              this.update(id, {
+                status: "failed",
+                cancelable: false,
+                message: `工作已停止，但暫存檔清理失敗：${error instanceof Error ? error.message : String(error)}`,
+              });
+            }
           }
         }
       }

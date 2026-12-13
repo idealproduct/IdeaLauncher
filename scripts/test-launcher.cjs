@@ -17,3 +17,5 @@ require("../tests/launcher.test.ts");
 require("../tests/content.test.ts");
 require("../tests/downloads.test.ts");
 require("../tests/fabric.test.ts");
+require("../tests/accounts.test.ts");
+require("../tests/presentation.test.ts");

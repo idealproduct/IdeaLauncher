@@ -18,6 +18,8 @@ const labels: Record<DownloadStatus, string> = {
   waiting: "等待手動下載",
   complete: "已完成",
   failed: "失敗",
+  canceling: "正在取消",
+  canceled: "已取消",
 };
 const bytes = (value: number): string =>
   value >= 1024 ** 3
@@ -74,7 +76,9 @@ export default function Downloads(): React.JSX.Element {
           <article key={task.id} className="download-task">
             <header>
               <div>
-                <Tag>{contentLabels[task.kind]}</Tag>
+                <Tag>
+                  {task.kind === "instance" ? "實例" : contentLabels[task.kind]}
+                </Tag>
                 <h2>{task.name}</h2>
               </div>
               <Tag
@@ -122,6 +126,25 @@ export default function Downloads(): React.JSX.Element {
             <footer>
               <span>{task.directory ?? "等待建立下載資料夾"}</span>
               <div className="download-actions">
+                {isDownloadActive(task) && task.cancelable !== false && (
+                  <Button
+                    danger
+                    size="small"
+                    onClick={() =>
+                      void window.api
+                        .cancelDownload(task.id)
+                        .catch((reason) =>
+                          message.error(
+                            reason instanceof Error
+                              ? reason.message
+                              : "取消失敗",
+                          ),
+                        )
+                    }
+                  >
+                    取消下載
+                  </Button>
+                )}
                 {task.directory && (
                   <Button size="small" onClick={() => open(task.id)}>
                     開啟資料夾

@@ -4,8 +4,10 @@ import { dirname, join } from "path";
 import type { PackPreview } from "../../../shared/content";
 import { positiveId } from "../../../shared/content";
 import { validateDownloadUrl } from "./CurseForge";
+import { imageDataUrl } from "./InstanceImages";
 
 export interface PackPlan extends Omit<PackPreview, "token"> {
+  icon?: string;
   overrides: string[];
   curseFiles: { projectID: number; fileID: number }[];
   remoteFiles: {
@@ -207,10 +209,20 @@ export async function inspectPackArchive(
     const entry = (cf ?? mr)!;
     if (entry.uncompressedSize > 8 * 1024 * 1024)
       throw new Error("模組包資訊檔過大");
-    return parsePackManifest(
+    const plan = parsePackManifest(
       JSON.parse((await readEntry(zip, entry)).toString("utf8")),
       cf ? "curseforge" : "modrinth",
     );
+    const icon = entries.find((entry) =>
+      [
+        "icon.png",
+        "pack.png",
+        ...plan.overrides.map((prefix) => `${prefix}/icon.png`),
+      ].includes(entry.fileName),
+    );
+    if (icon && icon.uncompressedSize <= 2 * 1024 * 1024)
+      plan.icon = imageDataUrl(await readEntry(zip, icon));
+    return plan;
   } finally {
     zip.close();
   }

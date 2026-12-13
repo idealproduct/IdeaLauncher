@@ -26,6 +26,7 @@ export const defaultGlobalSettings: GlobalSettings = {
 };
 
 export interface InstanceSummary extends LaunchSettings {
+  icon?: string;
   id: string;
   name: string;
   minecraftVersion: string;

@@ -239,18 +239,22 @@ export function validateDownloadUrl(value: string): URL {
   return url;
 }
 
+const CONTENT_DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
+
 export async function downloadContent(
   url: string,
   hashes: { algorithm: "sha1" | "sha512" | "md5"; value: string }[],
   maxSize = 512 * 1024 * 1024,
   request: typeof fetch = fetch,
   onProgress?: (received: number, total?: number) => void,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   let current = validateDownloadUrl(url);
   for (let redirects = 0; redirects <= 5; redirects++) {
+    const timeout = AbortSignal.timeout(CONTENT_DOWNLOAD_TIMEOUT_MS);
     const response = await request(current, {
       redirect: "manual",
-      signal: AbortSignal.timeout(120_000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       await response.body?.cancel();

@@ -1,3 +1,7 @@
+import {
+  recommendConcurrency,
+  recommendedConcurrency,
+} from "../src/main/app/content/DownloadConcurrency";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -14,6 +18,11 @@ import { downloadContent } from "../src/main/app/content/CurseForge";
 import { createHash } from "node:crypto";
 import type { DownloadTask } from "../src/shared/content";
 import type { InstallFile } from "../src/main/app/content/ContentInstaller";
+import { parallelEach } from "../src/main/app/content/Parallel";
+import {
+  installContext,
+  runInstallerTask,
+} from "../src/main/app/installer/InstallContext";
 
 const restrictedItem = (id: number): InstallFile => ({
   project: {
@@ -221,16 +230,200 @@ test("download directory defaults to the OS location, persists changes, and can 
       custom = join(root, "Custom");
     const store = new DownloadSettingsStore(path, original);
     assert.equal((await store.read()).directory, original);
+    assert.equal((await store.read()).concurrency, recommendedConcurrency());
+    await store.setConcurrency(6);
+    await assert.rejects(store.setConcurrency(0));
+    await assert.rejects(store.setConcurrency(37));
+    await assert.rejects(store.setConcurrency(2.5));
     await store.save(custom);
     assert.equal(
       (await new DownloadSettingsStore(path, original).read()).directory,
       custom,
     );
     assert.equal(JSON.parse(await readFile(path, "utf8")).directory, custom);
+    assert.equal((await store.read()).concurrency, 6);
     await assert.rejects(store.save("../relative"));
     await store.reset();
     assert.equal((await store.read()).directory, original);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("parallel downloads honor the limit and await every active worker before cleanup", async () => {
+  let active = 0,
+    peak = 0,
+    finished = 0;
+  const gate = deferred();
+  const result = parallelEach([1, 2, 3, 4], 2, async () => {
+    peak = Math.max(peak, ++active);
+    await gate.promise;
+    active--;
+    finished++;
+  });
+  await tick();
+  assert.equal(active, 2);
+  gate.resolve();
+  await result;
+  assert.equal(peak, 2);
+  assert.equal(finished, 4);
+  const failureGate = deferred();
+  let settled = false;
+  const failed = parallelEach([1, 2, 3], 2, async (item) => {
+    if (item === 1) throw new Error("failed");
+    await failureGate.promise;
+    settled = true;
+  });
+  const rejection = assert.rejects(failed, /failed/);
+  await tick();
+  assert.equal(settled, false);
+  failureGate.resolve();
+  await rejection;
+  assert.equal(settled, true);
+});
+
+test("cancel queued and waiting jobs cleans once and never runs or resumes them", async () => {
+  const queue = new DownloadQueue(() => undefined);
+  let calls = 0,
+    cleanup = 0;
+  const queued = queue.enqueue(
+    "queued",
+    "mod",
+    async () => {
+      calls++;
+    },
+    async () => {
+      cleanup++;
+    },
+  );
+  await queue.cancel(queued);
+  await tick();
+  assert.equal(queue.get(queued).status, "canceled");
+  assert.equal(calls, 0);
+  const waiting = queue.enqueue(
+    "waiting",
+    "mod",
+    async (context) =>
+      context.requireFiles(restrictedDownloads([restrictedItem(1)], new Map())),
+    async () => {
+      cleanup++;
+    },
+  );
+  await tick();
+  assert.equal(queue.get(waiting).status, "waiting");
+  await queue.cancel(waiting);
+  await queue.cancel(waiting);
+  assert.equal(queue.get(waiting).status, "canceled");
+  assert.throws(() => queue.resume(waiting));
+  assert.equal(cleanup, 2);
+});
+
+test("running cancellation aborts downloads and waits for workers before cleanup and next job", async () => {
+  const queue = new DownloadQueue(() => undefined);
+  const gate = deferred();
+  let signal: AbortSignal | undefined;
+  const order: string[] = [];
+  const first = queue.enqueue(
+    "running",
+    "mod",
+    async (context) => {
+      signal = context.signal;
+      await gate.promise;
+      order.push("settled");
+      context.update({ percent: 50 });
+    },
+    async () => {
+      order.push("cleanup");
+    },
+  );
+  const second = queue.enqueue("next", "mod", async () => {
+    order.push("next");
+  });
+  await tick();
+  await queue.cancel(first);
+  assert.equal(signal?.aborted, true);
+  assert.equal(queue.get(first).status, "canceling");
+  assert.deepEqual(order, []);
+  gate.resolve();
+  await tick();
+  assert.equal(queue.get(first).status, "canceled");
+  assert.equal(queue.get(second).status, "complete");
+  assert.deepEqual(order, ["settled", "cleanup", "next"]);
+});
+
+test("file commit disables cancellation and cleanup failure stays visible", async () => {
+  const queue = new DownloadQueue(() => undefined);
+  const gate = deferred();
+  const id = queue.enqueue("commit", "mod", async (context) => {
+    context.commit();
+    await gate.promise;
+  });
+  await tick();
+  await assert.rejects(queue.cancel(id), /提交/);
+  gate.resolve();
+  await tick();
+  assert.equal(queue.get(id).status, "complete");
+  const failed = queue.enqueue(
+    "cleanup error",
+    "mod",
+    async () => undefined,
+    async () => {
+      throw new Error("disk locked");
+    },
+  );
+  await tick();
+  assert.equal(queue.get(failed).status, "failed");
+  assert.match(queue.get(failed).message, /disk locked/);
+});
+
+test("HTTP downloads receive the task cancellation signal", async () => {
+  const controller = new AbortController();
+  let received: AbortSignal | undefined;
+  const task = downloadContent(
+    "https://cdn.modrinth.com/test",
+    [],
+    64,
+    async (_url, init) => {
+      received = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) =>
+        received!.addEventListener("abort", () => reject(received!.reason), {
+          once: true,
+        }),
+      );
+    },
+    undefined,
+    controller.signal,
+  );
+  controller.abort(new Error("cancel fixture"));
+  await assert.rejects(task, /cancel fixture/);
+  assert.equal(received?.aborted, true);
+});
+
+test("loader cancellation waits for the installer to release resources", async () => {
+  const controller = new AbortController();
+  const gate = deferred();
+  let reject!: (error: Error) => void;
+  let finished = false;
+  const result = installContext.run(
+    { signal: controller.signal, concurrency: 2 },
+    () =>
+      runInstallerTask({
+        startAndWait: () =>
+          new Promise((_resolve, fail) => {
+            reject = fail;
+          }),
+        cancel: async () => {
+          reject(new Error("loader canceled"));
+          await gate.promise;
+        },
+      }),
+  );
+  const caught = assert.rejects(result, /loader canceled/).then(() => {
+    finished = true;
+  });
+  controller.abort();
+  await tick();
+  assert.equal(finished, false);
+  gate.resolve();
+  await caught;
 });
